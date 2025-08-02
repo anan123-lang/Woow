@@ -1,0 +1,541 @@
+repeat task.wait() until game:IsLoaded()
+local HttpService = game:GetService("HttpService")
+local TeleportService = game:GetService("TeleportService")
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local StarterGui = game:GetService("StarterGui")
+local RunService = game:GetService("RunService")
+
+-- Bağımsız konfigürasyon
+local SNIPER_CONFIG = {
+    MAX_SERVER_PAGES = 400,
+    BATCH_SIZE = 45,
+    BASE_DELAY = 0.75,
+    PAGE_FETCH_DELAY = 1.9,
+    RATE_LIMIT_WAIT = 55,
+    RATE_LIMIT_PAGE_COUNT = 4,
+    AVATAR_CHECK_DELAY = 0.65,
+    RETRY_COUNT = 6,
+    RETRY_DELAY_MULTIPLIER = 1.7,
+    TELEPORT_RETRY_DELAY = 6,
+    GUI_TOGGLE_KEY = Enum.KeyCode.F2,  -- Farklı tuş ataması
+    THEME = {
+        Dark = {
+            Background = Color3.fromRGB(25, 25, 35), 
+            Secondary = Color3.fromRGB(40, 40, 50),
+            Text = Color3.fromRGB(230, 230, 240), 
+            Accent = Color3.fromRGB(0, 180, 255),
+            Error = Color3.fromRGB(255, 70, 70), 
+            Success = Color3.fromRGB(70, 220, 70)
+        },
+        Light = {
+            Background = Color3.fromRGB(245, 245, 250), 
+            Secondary = Color3.fromRGB(225, 225, 235),
+            Text = Color3.fromRGB(30, 30, 40), 
+            Accent = Color3.fromRGB(0, 140, 230),
+            Error = Color3.fromRGB(220, 20, 20), 
+            Success = Color3.fromRGB(50, 170, 50)
+        }
+    }
+}
+
+-- Bağımsız değişkenler
+local sniperTheme = SNIPER_CONFIG.THEME.Dark
+local isHunting, currentTask, avatarCache2 = false, nil, {}
+local rateCounter, lastBatch, lastAlert = 0, 0, 0
+
+-- Bağımsız bildirim fonksiyonu
+local function ShowNotice(title, text, duration)
+    local now = os.time()
+    if now - lastAlert < 2 then return end
+    lastAlert = now
+    StarterGui:SetCore("SendNotification", {
+        Title = title, 
+        Text = text, 
+        Duration = duration or 4,
+        Icon = "rbxassetid://6726579484"
+    })
+end
+
+-- HTTP isteği için uyumluluk
+local Fetch = (syn and syn.request) or (http and http.request) or http_request or (request and function(t) return request(t) end)
+if not Fetch then ShowNotice("Hata", "HTTP kütüphanesi bulunamadı!", 10) return end
+
+-- Gecikme yönetimi
+local function ManageDelays()
+    local currentTime = os.time()
+    if currentTime - lastBatch < 1 then task.wait(1.1)
+    elseif currentTime - lastBatch < 2 then task.wait(0.75) end
+    lastBatch = currentTime
+end
+
+-- HTTP isteği
+local function SafeRequest(options)
+    local tries, delay = 0, SNIPER_CONFIG.BASE_DELAY
+    while tries <= SNIPER_CONFIG.RETRY_COUNT do
+        local success, response = pcall(Fetch, options)
+        if success and response then
+            if response.StatusCode == 200 then return response 
+            elseif response.StatusCode == 429 then
+                local waitTime = math.random(7, 10)
+                ShowNotice("Hız Sınırı", "API limiti. "..waitTime.."s bekleniyor...", waitTime)
+                task.wait(waitTime)
+                delay = delay * SNIPER_CONFIG.RETRY_DELAY_MULTIPLIER 
+            else
+                task.wait(delay)
+                delay = delay * SNIPER_CONFIG.RETRY_DELAY_MULTIPLIER 
+            end
+        else
+            task.wait(delay)
+            delay = delay * SNIPER_CONFIG.RETRY_DELAY_MULTIPLIER 
+        end
+        tries += 1
+    end
+    return nil
+end
+
+-- GUI oluşturma
+if game.CoreGui:FindFirstChild("SniperPro") then game.CoreGui.SniperPro:Destroy() end
+
+local hunterUI = Instance.new("ScreenGui")
+hunterUI.Name = "SniperPro"  -- Farklı isim
+hunterUI.Parent = game.CoreGui
+hunterUI.ResetOnSpawn = false
+
+local mainFrame = Instance.new("Frame")
+mainFrame.Size = UDim2.new(0, 370, 0, 520)
+mainFrame.Position = UDim2.new(0.7, -185, 0.5, -260)  -- Farklı pozisyon
+mainFrame.BackgroundColor3 = sniperTheme.Background
+mainFrame.AnchorPoint = Vector2.new(0.5, 0.5)
+mainFrame.Active, mainFrame.Draggable = true, true
+mainFrame.Parent = hunterUI
+Instance.new("UICorner", mainFrame).CornerRadius = UDim.new(0, 12)
+
+-- Başlık çubuğu
+local titleBar = Instance.new("Frame", mainFrame)
+titleBar.Size = UDim2.new(1, 0, 0, 40)
+titleBar.BackgroundColor3 = sniperTheme.Secondary
+
+local titleLabel = Instance.new("TextLabel", titleBar)
+titleLabel.Size = UDim2.new(1, -50, 1, 0)
+titleLabel.Position = UDim2.new(0, 15, 0, 0)
+titleLabel.Text = "PRO SNIPER v2"  -- Farklı başlık
+titleLabel.TextColor3 = sniperTheme.Text
+titleLabel.Font, titleLabel.TextSize = Enum.Font.GothamBold, 17
+titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+
+local closeBtn = Instance.new("TextButton", titleBar)
+closeBtn.Size = UDim2.new(0, 40, 1, 0)
+closeBtn.Position = UDim2.new(1, -40, 0, 0)
+closeBtn.Text, closeBtn.TextColor3 = "✕", sniperTheme.Text
+closeBtn.Font, closeBtn.TextSize = Enum.Font.GothamBold, 20
+closeBtn.MouseButton1Click:Connect(function() hunterUI.Enabled = false end)
+
+-- Giriş alanları
+local function CreateInput(parent, yPos, placeholder, isLocked, defaultText, multiline)
+    local frame = Instance.new("Frame", parent)
+    frame.Size = UDim2.new(0.94, 0, 0, multiline and 80 or 50)
+    frame.Position = UDim2.new(0.03, 0, yPos, 0)
+    
+    local box = Instance.new("TextBox", frame)
+    box.Size = UDim2.new(1, 0, 0, multiline and 70 or 40)
+    box.Position = UDim2.new(0, 0, 0, 10)
+    box.PlaceholderText, box.Text = placeholder, defaultText or ""
+    box.BackgroundColor3, box.TextColor3 = sniperTheme.Secondary, sniperTheme.Text
+    box.Font, box.TextSize = Enum.Font.Gotham, 14
+    box.TextEditable, box.MultiLine, box.TextWrapped = not isLocked, multiline, multiline
+    
+    Instance.new("UICorner", box).CornerRadius = UDim.new(0, 8)
+    local pad = Instance.new("UIPadding", box)
+    pad.PaddingLeft, pad.PaddingRight = UDim.new(0, 12), UDim.new(0, 12)
+    
+    return box
+end
+
+local gameIdInput = CreateInput(mainFrame, 0.06, "Oyun ID", true, tostring(game.PlaceId))
+local playerInput = CreateInput(mainFrame, 0.16, "Kullanıcı Adları (virgülle ayır)", false, "", true)
+
+-- Butonlar
+local trackButton = Instance.new("TextButton", mainFrame)
+trackButton.Size = UDim2.new(0.94, 0, 0, 50)
+trackButton.Position = UDim2.new(0.03, 0, 0.32, 0)
+trackButton.Text, trackButton.TextColor3 = "TAKİBE BAŞLA", Color3.fromRGB(255, 255, 255)
+trackButton.Font, trackButton.TextSize = Enum.Font.GothamBold, 16
+trackButton.BackgroundColor3 = sniperTheme.Accent
+Instance.new("UICorner", trackButton).CornerRadius = UDim.new(0, 8)
+
+-- İlerleme çubuğu
+local progressBar = Instance.new("Frame", mainFrame)
+progressBar.Size = UDim2.new(0.94, 0, 0, 20)
+progressBar.Position = UDim2.new(0.03, 0, 0.42, 0)
+progressBar.BackgroundColor3 = sniperTheme.Secondary
+Instance.new("UICorner", progressBar).CornerRadius = UDim.new(0, 8)
+
+local progressFill = Instance.new("Frame", progressBar)
+progressFill.Size = UDim2.new(0, 0, 1, 0)
+progressFill.BackgroundColor3 = sniperTheme.Accent
+Instance.new("UICorner", progressFill).CornerRadius = UDim.new(0, 8)
+
+local progressText = Instance.new("TextLabel", progressBar)
+progressText.Size = UDim2.new(1, 0, 1, 0)
+progressText.Text, progressText.TextColor3 = "0%", sniperTheme.Text
+progressText.Font, progressText.TextSize = Enum.Font.GothamBold, 13
+
+-- İstatistikler
+local statsPanel = Instance.new("Frame", mainFrame)
+statsPanel.Size = UDim2.new(0.94, 0, 0, 90)
+statsPanel.Position = UDim2.new(0.03, 0, 0.47, 0)
+
+local function CreateStatLabel(parent, position, text)
+    local label = Instance.new("TextLabel", parent)
+    label.Size = UDim2.new(0.48, 0, 0, 25)
+    label.Position = position
+    label.Text, label.TextColor3 = text, sniperTheme.Text
+    label.Font, label.TextSize = Enum.Font.Gotham, 13
+    label.TextXAlignment = Enum.TextXAlignment.Left
+    return label
+end
+
+local pagesStat = CreateStatLabel(statsPanel, UDim2.new(0, 0, 0, 0), "📚 Sayfalar: 0")
+local serversStat = CreateStatLabel(statsPanel, UDim2.new(0.52, 0, 0, 0), "🌐 Sunucular: 0")
+local playersStat = CreateStatLabel(statsPanel, UDim2.new(0, 0, 0.33, 0), "👥 Oyuncular: 0")
+local timeStat = CreateStatLabel(statsPanel, UDim2.new(0.52, 0, 0.33, 0), "⏱ Süre: 0s")
+
+local foundStat = CreateStatLabel(statsPanel, UDim2.new(0, 0, 0.66, 0), "🎯 Bulunan: 0")
+foundStat.TextColor3, foundStat.Font, foundStat.Visible = sniperTheme.Success, Enum.Font.GothamBold, false
+
+-- Durum etiketi
+local statusLabel = Instance.new("TextLabel", mainFrame)
+statusLabel.Size = UDim2.new(0.94, 0, 0, 90)
+statusLabel.Position = UDim2.new(0.03, 0, 0.62, 0)
+statusLabel.Text, statusLabel.TextColor3 = "Hazır", sniperTheme.Text
+statusLabel.Font, statusLabel.TextSize = Enum.Font.Gotham, 14
+statusLabel.TextWrapped, statusLabel.TextYAlignment = true, Enum.TextYAlignment.Top
+
+-- Kontrol butonları
+local themeBtn = Instance.new("TextButton", mainFrame)
+themeBtn.Size = UDim2.new(0.94, 0, 0, 35)
+themeBtn.Position = UDim2.new(0.03, 0, 0.82, 0)
+themeBtn.Text, themeBtn.TextColor3 = "TEMA DEĞİŞTİR", sniperTheme.Text
+themeBtn.BackgroundColor3 = sniperTheme.Secondary
+Instance.new("UICorner", themeBtn).CornerRadius = UDim.new(0, 8)
+
+local copyIdBtn = Instance.new("TextButton", mainFrame)
+copyIdBtn.Size = UDim2.new(0.94, 0, 0, 35)
+copyIdBtn.Position = UDim2.new(0.03, 0, 0.89, 0)
+copyIdBtn.Text, copyIdBtn.TextColor3 = "Oyun ID'sini Kopyala", sniperTheme.Text
+copyIdBtn.BackgroundColor3 = sniperTheme.Secondary
+Instance.new("UICorner", copyIdBtn).CornerRadius = UDim.new(0, 8)
+
+-- Tema uygulama
+local function ApplyTheme(theme)
+    sniperTheme = theme
+    mainFrame.BackgroundColor3 = theme.Background
+    titleBar.BackgroundColor3 = theme.Secondary
+    titleLabel.TextColor3 = theme.Text
+    closeBtn.TextColor3 = theme.Text
+    gameIdInput.BackgroundColor3, gameIdInput.TextColor3 = theme.Secondary, theme.Text
+    playerInput.BackgroundColor3, playerInput.TextColor3 = theme.Secondary, theme.Text
+    trackButton.BackgroundColor3 = theme.Accent
+    progressBar.BackgroundColor3 = theme.Secondary
+    progressFill.BackgroundColor3 = theme.Accent
+    progressText.TextColor3 = theme.Text
+    pagesStat.TextColor3 = theme.Text
+    serversStat.TextColor3 = theme.Text
+    playersStat.TextColor3 = theme.Text
+    timeStat.TextColor3 = theme.Text
+    foundStat.TextColor3 = theme.Success
+    statusLabel.TextColor3 = theme.Text
+    themeBtn.BackgroundColor3, themeBtn.TextColor3 = theme.Secondary, theme.Text
+    copyIdBtn.BackgroundColor3, copyIdBtn.TextColor3 = theme.Secondary, theme.Text
+end
+
+-- Tema değiştirme
+themeBtn.MouseButton1Click:Connect(function()
+    ApplyTheme(sniperTheme == SNIPER_CONFIG.THEME.Dark and SNIPER_CONFIG.THEME.Light or SNIPER_CONFIG.THEME.Dark)
+end)
+
+-- ID kopyalama
+copyIdBtn.MouseButton1Click:Connect(function()
+    if setclipboard then
+        setclipboard(game.PlaceId)
+        ShowNotice("Başarılı", "Oyun ID'si kopyalandı!", 3)
+    else
+        ShowNotice("Hata", "Clipboard fonksiyonu yok", 3)
+    end
+end)
+
+-- Kullanıcı ID alma
+local function GetPlayerId(target)
+    target = string.gsub(target, "^%s*(.-)%s*$", "%1")
+    if tonumber(target) then return tonumber(target), target end
+    
+    local success, userId = pcall(function()
+        return Players:GetUserIdFromNameAsync(target)
+    end)
+    
+    return success and userId or nil, target
+end
+
+-- Avatar URL'yi normalize etme
+local function normalizeAvatarUrl(url)
+    if not url then return "" end
+    return url:match("(https?://[^%?]+)") or url
+end
+
+-- Avatar URL alma
+local function GetAvatarUrl(userId)
+    if avatarCache2[userId] then return avatarCache2[userId] end
+    
+    local url = string.format("https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=%d&size=150x150&format=Png", userId)
+    local response = SafeRequest({Url = url, Method = "GET"})
+    if not response then return nil end
+    
+    local success, data = pcall(HttpService.JSONDecode, HttpService, response.Body)
+    if not success or not data or not data.data or not data.data[1] then return nil end
+    
+    avatarCache2[userId] = normalizeAvatarUrl(data.data[1].imageUrl)
+    return avatarCache2[userId]
+end
+
+-- İlerleme güncelleme
+local function UpdateProgress(percent)
+    progressFill:TweenSize(UDim2.new(percent / 100, 0, 1, 0), 
+        Enum.EasingDirection.Out, Enum.EasingStyle.Quad, 0.3, true)
+    progressText.Text = string.format("%d%%", percent)
+end
+
+-- Toplu avatar kontrolü
+local function CheckBatch(batch, targetAvatars)
+    local requests = {}
+    for _, entry in ipairs(batch) do
+        table.insert(requests, {
+            type = "AvatarHeadShot", 
+            token = entry.token, 
+            format = "Png", 
+            size = "150x150"
+        })
+    end
+    
+    local options = {
+        Url = "https://thumbnails.roblox.com/v1/batch",
+        Method = "POST",
+        Headers = {
+            ["Content-Type"] = "application/json",
+            ["Accept"] = "application/json"
+        },
+        Body = HttpService:JSONEncode(requests)
+    }
+    
+    ManageDelays()
+    local response = SafeRequest(options)
+    if not response then return nil, nil, nil end
+    
+    local success, data = pcall(HttpService.JSONDecode, HttpService, response.Body)
+    if not success or not data or not data.data then return nil, nil, nil end
+    
+    for i, item in ipairs(data.data) do
+        if item.state == "Completed" and item.imageUrl then
+            local normalizedUrl = normalizeAvatarUrl(item.imageUrl)
+            if targetAvatars[normalizedUrl] then
+                return batch[i].placeId, batch[i].jobId, targetAvatars[normalizedUrl]
+            end
+        end
+    end
+    
+    return nil, nil, nil
+end
+
+-- Ana takip fonksiyonu
+local function StartTracking()
+    if isHunting then
+        isHunting = false
+        trackButton.Text = "TAKİBE BAŞLA"
+        statusLabel.Text = "Takip durduruldu."
+        return
+    end
+    
+    local placeId = tonumber(gameIdInput.Text)
+    local targetsInput = playerInput.Text
+    if not placeId or #targetsInput < 2 then 
+        ShowNotice("Hata", "Geçersiz giriş!", 3) 
+        return 
+    end
+    
+    -- Çoklu hedef işleme
+    local targets = {}
+    for target in string.gmatch(targetsInput, "[^,]+") do
+        local userId, name = GetPlayerId(target)
+        if userId then table.insert(targets, {id = userId, name = name}) end
+    end
+    
+    if #targets == 0 then
+        statusLabel.Text = "Geçerli kullanıcı bulunamadı!"
+        ShowNotice("Hata", "Geçerli kullanıcı bulunamadı!", 5)
+        return
+    end
+    
+    isHunting = true
+    trackButton.Text = "TAKİP EDİLİYOR... (DURDUR)"
+    statusLabel.Text = "Başlatılıyor..."
+    rateCounter = 0
+    progressFill.Size = UDim2.new(0, 0, 1, 0)
+    progressText.Text = "0%"
+    pagesStat.Text = "📚 Sayfalar: 0"
+    serversStat.Text = "🌐 Sunucular: 0"
+    playersStat.Text = "👥 Oyuncular: 0"
+    timeStat.Text = "⏱ Süre: 0s"
+    foundStat.Visible = false
+    
+    currentTask = task.spawn(function()
+        -- Avatar URL'leri topla ve normalize et
+        local targetAvatars = {}
+        local targetNames = {}
+        
+        for _, target in ipairs(targets) do
+            local avatarUrl = GetAvatarUrl(target.id)
+            if avatarUrl then
+                targetAvatars[avatarUrl] = target.name
+                targetNames[target.name] = true
+            end
+        end
+        
+        if next(targetAvatars) == nil then
+            statusLabel.Text = "Avatar alınamadı!"
+            isHunting = false
+            trackButton.Text = "TAKİBE BAŞLA"
+            return
+        end
+        
+        local namesList = table.concat(targetNames, ", ")
+        statusLabel.Text = string.format("Hedefler: %s\nSunucular taranıyor...", namesList)
+        ShowNotice("Bilgi", "Hedefler aranıyor: "..namesList, 5)
+        
+        local cursor, pages, servers, players, found = "", 0, 0, 0, false
+        local startTime = os.time()
+        local foundCount = 0
+        local timer = RunService.Heartbeat:Connect(function()
+            timeStat.Text = string.format("⏱ Süre: %ds", os.time() - startTime)
+        end)
+        
+        while pages < SNIPER_CONFIG.MAX_SERVER_PAGES and isHunting and not found do
+            if pages > 0 and pages % SNIPER_CONFIG.RATE_LIMIT_PAGE_COUNT == 0 then
+                statusLabel.Text = string.format("API sınırı: %ds bekleniyor...", SNIPER_CONFIG.RATE_LIMIT_WAIT)
+                for i = SNIPER_CONFIG.RATE_LIMIT_WAIT, 1, -1 do
+                    if not isHunting then break end
+                    statusLabel.Text = string.format("API sınırı: %ds kaldı...", i)
+                    task.wait(1)
+                end
+                statusLabel.Text = "Bekleme tamamlandı."
+                task.wait(1)
+            end
+            
+            local url = "https://games.roblox.com/v1/games/"..placeId.."/servers/0?limit=100"
+            if cursor ~= "" then url = url.."&cursor="..cursor end
+            
+            statusLabel.Text = string.format("Sayfa %d yükleniyor...", pages+1)
+            UpdateProgress((pages / SNIPER_CONFIG.MAX_SERVER_PAGES) * 100)
+            task.wait(SNIPER_CONFIG.PAGE_FETCH_DELAY)
+            
+            local response = SafeRequest({Url = url, Method = "GET"})
+            if not response then
+                task.wait(3)
+                response = SafeRequest({Url = url, Method = "GET"})
+                if not response then cursor = nil end
+            end
+            
+            if response then
+                local success, data = pcall(HttpService.JSONDecode, HttpService, response.Body)
+                if not success or not data or not data.data then 
+                    cursor = nil
+                else
+                    local serverList = {}
+                    for _, server in ipairs(data.data) do
+                        if server.playing and server.playing > 0 and server.playerTokens then
+                            servers = servers + 1
+                            players = players + server.playing
+                            for _, token in ipairs(server.playerTokens) do
+                                table.insert(serverList, {
+                                    placeId = placeId,
+                                    jobId = server.id,
+                                    token = token
+                                })
+                            end
+                        end
+                    end
+                    
+                    pages = pages + 1
+                    pagesStat.Text = string.format("📚 Sayfalar: %d/%d", pages, SNIPER_CONFIG.MAX_SERVER_PAGES)
+                    serversStat.Text = string.format("🌐 Sunucular: %d", servers)
+                    playersStat.Text = string.format("👥 Oyuncular: %d", players)
+                    statusLabel.Text = string.format("Sayfa %d: %d sunucu", pages, #serverList)
+                    
+                    if #serverList > 500 then SNIPER_CONFIG.AVATAR_CHECK_DELAY = 1.0 end
+                    
+                    local batchNum, totalBatches = 0, math.ceil(#serverList / SNIPER_CONFIG.BATCH_SIZE)
+                    for i = 1, #serverList, SNIPER_CONFIG.BATCH_SIZE do
+                        if not isHunting or found then break end
+                        batchNum = batchNum + 1
+                        
+                        statusLabel.Text = string.format("Sayfa %d - Grup %d/%d", pages, batchNum, totalBatches)
+                        UpdateProgress(((pages-1) + (batchNum/totalBatches)) / SNIPER_CONFIG.MAX_SERVER_PAGES * 100)
+                        
+                        local batch, endIdx = {}, math.min(i+SNIPER_CONFIG.BATCH_SIZE-1, #serverList)
+                        for j = i, endIdx do table.insert(batch, serverList[j]) end
+                        
+                        local foundPlace, foundJob, foundName = CheckBatch(batch, targetAvatars)
+                        
+                        if foundPlace and foundJob then
+                            foundCount = foundCount + 1
+                            foundStat.Text = string.format("🎯 Bulunan: %s (%d)", foundName, foundCount)
+                            foundStat.Visible = true
+                            
+                            statusLabel.Text = string.format("%s bulundu! Işınlanılıyor...", foundName)
+                            ShowNotice("Başarılı", foundName.." bulundu!", 3)
+                            
+                            for attempt = 1, SNIPER_CONFIG.RETRY_COUNT do
+                                local success, err = pcall(TeleportService.TeleportToPlaceInstance, 
+                                    TeleportService, foundPlace, foundJob)
+                                if success then 
+                                    found = true 
+                                    break
+                                else
+                                    statusLabel.Text = string.format("Işınlanma hatası (%d/%d)", attempt, SNIPER_CONFIG.RETRY_COUNT)
+                                    task.wait(SNIPER_CONFIG.TELEPORT_RETRY_DELAY)
+                                end
+                            end
+                            if found then break end
+                        end
+                        
+                        if not found and batchNum < totalBatches then 
+                            task.wait(SNIPER_CONFIG.AVATAR_CHECK_DELAY) 
+                        end
+                    end
+                    
+                    cursor = data.nextPageCursor or nil
+                end
+            end
+            if not cursor then break end
+            task.wait(0.5)
+        end
+        
+        timer:Disconnect()
+        statusLabel.Text = found and "Işınlanma başarılı!" or "Hedefler bulunamadı!"
+        isHunting = false
+        trackButton.Text = "TAKİBE BAŞLA"
+        UpdateProgress(100)
+    end)
+end
+
+-- Olay bağlantıları
+trackButton.MouseButton1Click:Connect(StartTracking)
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if not gameProcessed and input.KeyCode == SNIPER_CONFIG.GUI_TOGGLE_KEY then 
+        hunterUI.Enabled = not hunterUI.Enabled 
+    end
+end)
+
+-- Başlangıç ayarları
+ApplyTheme(SNIPER_CONFIG.THEME.Dark)
+statusLabel.Text = "Hazır. Takip için hedef girin."
+ShowNotice("PRO SNIPER", "Profesyonel sniper yüklendi!", 5)
